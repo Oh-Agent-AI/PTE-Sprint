@@ -2,6 +2,11 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './ui/App';
 import './ui/styles.css';
+import { testHooks } from './testing/hooks';
+import { setAcceptSynthetic } from './evidence/policy';
+
+// CI acceptance harness only (window.__PTE_TEST_HOOKS__ set by Playwright before load).
+if (testHooks()?.acceptSynthetic) setAcceptSynthetic(true);
 
 createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
 

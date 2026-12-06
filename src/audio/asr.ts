@@ -1,3 +1,4 @@
+import { testHooks } from '../testing/hooks';
 /**
  * Optional live transcription via the Web Speech API. Availability varies by
  * platform (often missing in desktop WebViews); results are treated as medium
@@ -8,13 +9,21 @@ type SR = { start(): void; stop(): void; abort(): void; continuous: boolean; int
   onerror: ((e: unknown) => void) | null; onend: (() => void) | null };
 
 export function asrAvailable(): boolean {
+  if (testHooks()?.transcript) return true;
   const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
   return !!(w.SpeechRecognition || w.webkitSpeechRecognition);
 }
 
 export interface LiveTranscriber { stop(): Promise<string> }
 
-export function startTranscriber(): LiveTranscriber | null {
+
+/** `testQuestionId` is used only by the CI virtual device hook; it is never passed to a real recognizer. */
+export function startTranscriber(testQuestionId?: string): LiveTranscriber | null {
+  const hooks = testHooks();
+  if (hooks?.transcript && testQuestionId) {
+    const t = hooks.transcript(testQuestionId);
+    return { stop: async () => (t ?? '').trim() };
+  }
   const w = window as unknown as { SpeechRecognition?: new () => SR; webkitSpeechRecognition?: new () => SR };
   const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
   if (!Ctor) return null;

@@ -45,7 +45,31 @@ export function createSession(blueprint: Blueprint, mode: ExamMode, userId: stri
     comparable: !timeScale,
     timeScale,
     timerExpiredFor: null,
+    revision: 0,
+    itemAnomalies: {},
+    exposedAt: {},
   };
+}
+
+/** Identifies which item/attempt an asynchronous callback (audio end, recorder stop) belongs to. */
+export interface CallbackRef { index: number; attemptId: string }
+
+/** True when a callback was issued for an item/attempt that is no longer current (H3 stale callback). */
+export function isStale(session: ExamSession, ref: CallbackRef | undefined): boolean {
+  if (!ref) return false;
+  return session.status !== 'in_progress' || ref.index !== session.currentIndex || session.attemptIds[ref.index] !== ref.attemptId;
+}
+
+function stale(session: ExamSession, now: number, kind: string, ref: CallbackRef): Transition {
+  const tx = new Tx(session, now);
+  tx.emit('callback.stale_ignored', { kind, index: ref.index, current_index: session.currentIndex, phase: session.phase }, ref.attemptId);
+  return tx.done('stale');
+}
+
+function markItem(s: ExamSession, index: number, code: string) {
+  const m = { ...(s.itemAnomalies ?? {}) };
+  m[index] = [...(m[index] ?? []), code];
+  s.itemAnomalies = m;
 }
 
 class Tx {
@@ -92,6 +116,11 @@ function beginItem(tx: Tx) {
   const item = currentItem(s);
   const spec = ITEM_SPECS[item.type];
   if (!s.attemptIds[s.currentIndex]) s.attemptIds[s.currentIndex] = newId('att');
+  // Opening an item consumes it: the learner is exposed from the first render/playback, finished or not (M2 §08).
+  if (s.exposedAt?.[s.currentIndex] == null) {
+    s.exposedAt = { ...(s.exposedAt ?? {}), [s.currentIndex]: tx.now };
+    tx.emit('item.exposed', { index: s.currentIndex, question_id: item.questionId, question_version: item.questionVersion, mode: s.mode, pool: s.blueprint.pool ?? 'unknown' });
+  }
   s.answeringStartedAt = null;
   s.timerExpiredFor = null;
   const k = s.timeScale ?? 1;
@@ -112,9 +141,20 @@ function answeringDeadline(s: ExamSession, now: number): number | null {
   return now + (spec.maxRecordMs ?? 0);
 }
 
-export function start(session: ExamSession, now: number): Transition {
+export interface PreflightResult { ok: boolean; reasons: string[] }
+
+/**
+ * Start the exam. Strict sessions refuse to start unless the preflight passed (device check valid, paper hash and
+ * every asset verified — PRD TST-01/02). The refusal is logged; the paper stays unexposed.
+ */
+export function start(session: ExamSession, now: number, preflight: PreflightResult = { ok: true, reasons: [] }): Transition {
   if (session.phase !== 'preflight' && session.phase !== 'ready') {
     return { session, events: [], rejected: 'already_started' };
+  }
+  if (session.mode === 'strict' && !preflight.ok) {
+    const tx = new Tx(session, now);
+    tx.emit('exam.start_refused', { reasons: preflight.reasons }, null);
+    return tx.done(`preflight_failed:${preflight.reasons.join(',')}`);
   }
   const tx = new Tx(session, now);
   tx.s.startedAt = now;
@@ -186,13 +226,34 @@ function expireWfdBlock(tx: Tx) {
   }
 }
 
-/** Stimulus audio finished playing (reported by the audio player). */
-export function audioCompleted(session: ExamSession, now: number): Transition {
+/**
+ * Stimulus audio finished playing (a real `ended` from the player). Only this advances a strict item.
+ * `ref` guards against late callbacks from an earlier item or a retried attempt.
+ */
+export function audioCompleted(session: ExamSession, now: number, ref?: CallbackRef): Transition {
+  if (isStale(session, ref)) return stale(session, now, 'audio.ended', ref!);
   if (session.phase !== 'stimulus') return { session, events: [] };
   const tx = new Tx(session, now);
   tx.emit('audio.completed', {});
   tx.enter('answering', answeringDeadline(tx.s, now));
   if (currentItem(tx.s).type !== 'WFD') tx.emit('recording.started', { trigger: 'audio_completed' });
+  return tx.done();
+}
+
+/**
+ * Stimulus playback failed (`error`) or never reported its end (`watchdog`). The audio plays once, so the item is
+ * not replayed in strict mode: the learner may still answer, but the item is flagged AUDIO_INVALID and excluded
+ * from baseline/retest evidence. `cancelled` is not a failure and never advances anything.
+ */
+export function audioFailed(session: ExamSession, now: number, reason: 'error' | 'watchdog', ref?: CallbackRef): Transition {
+  if (isStale(session, ref)) return stale(session, now, `audio.${reason}`, ref!);
+  if (session.phase !== 'stimulus') return { session, events: [] };
+  const tx = new Tx(session, now);
+  const idx = tx.s.currentIndex;
+  tx.emit('audio.failed', { reason, index: idx });
+  markItem(tx.s, idx, `audio_${reason}`);
+  tx.enter('answering', answeringDeadline(tx.s, now));
+  if (currentItem(tx.s).type !== 'WFD') tx.emit('recording.started', { trigger: `audio_${reason}` });
   return tx.done();
 }
 
@@ -225,7 +286,11 @@ function recordAnswer(tx: Tx, answer: AnswerPayload, at: number, assistance: str
  * Submit the answer for the current item. Idempotent: a second submit for the
  * same item (double click, timeout racing Next, recorder end racing timer) is ignored.
  */
-export function submit(session: ExamSession, itemIndex: number, answer: AnswerPayload, now: number, assistance: string[] = []): Transition {
+export function submit(session: ExamSession, itemIndex: number, answer: AnswerPayload, now: number, assistance: string[] = [], attemptId?: string): Transition {
+  if (attemptId && session.attemptIds[itemIndex] !== attemptId) {
+    // A recorder from a previous attempt (practice retry) or a dead session finished late: never let it submit.
+    return stale(session, now, 'recorder.stop', { index: itemIndex, attemptId });
+  }
   if (session.answers[itemIndex] || itemIndex !== session.currentIndex) {
     const tx = new Tx(session, now);
     tx.emit('answer.duplicate_ignored', { index: itemIndex }, session.attemptIds[itemIndex] ?? null);
@@ -236,6 +301,10 @@ export function submit(session: ExamSession, itemIndex: number, answer: AnswerPa
   const tx = new Tx(session, now);
   if (answer.kind === 'audio' && answer.endedBy === 'device_error') {
     tx.s.anomalies.push(`device_error@${itemIndex}`);
+    markItem(tx.s, itemIndex, 'recording_failed');
+    tx.emit('recording.failed', { index: itemIndex });
+  } else if (answer.kind === 'audio' && (answer.endedBy === 'no_audio' || !answer.recordingId)) {
+    markItem(tx.s, itemIndex, 'recording_missing');
   }
   recordAnswer(tx, answer, now, assistance);
   tx.enter('submitted', null);
@@ -306,6 +375,7 @@ export function resume(session: ExamSession, now: number): Transition {
     if (lostAudio || lostStimulus) {
       s.comparable = false;
       s.anomalies.push(`interrupted@${s.currentIndex}`);
+      markItem(s, s.currentIndex, 'interrupted');
       tx.emit('exam.interrupted', { index: s.currentIndex, phase: s.phase });
       if (!s.answers[s.currentIndex]) {
         const answer: AnswerPayload = item.type === 'WFD'

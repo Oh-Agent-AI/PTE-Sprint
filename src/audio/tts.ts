@@ -1,3 +1,4 @@
+import { testHooks } from '../testing/hooks';
 /**
  * Stimulus audio via the platform speech synthesizer (no recorded audio assets in M1).
  * `speak` resolves when playback ends; a watchdog resolves anyway if the engine never
@@ -28,7 +29,17 @@ export function warmUpVoices(): Promise<void> {
   });
 }
 
-export function speak(text: string, opts: { rate?: number } = {}): SpeakHandle {
+
+export function speak(text: string, opts: { rate?: number; testQuestionId?: string } = {}): SpeakHandle {
+  const hooks = testHooks();
+  if (hooks?.stimulus && opts.testQuestionId) {
+    const sim = hooks.stimulus(opts.testQuestionId);
+    let cancelled = false;
+    let fire!: (v: 'ended' | 'watchdog' | 'error' | 'cancelled') => void;
+    const done = new Promise<'ended' | 'watchdog' | 'error' | 'cancelled'>((r) => { fire = r; });
+    const t = setTimeout(() => { if (!cancelled) fire(sim.result); }, sim.ms ?? 800);
+    return { done, cancel() { cancelled = true; clearTimeout(t); fire('cancelled'); } };
+  }
   if (!ttsAvailable()) {
     return { done: Promise.resolve('error'), cancel() {} };
   }

@@ -5,7 +5,8 @@ import { computeSkillStates, latestOutcomes, type SkillState } from '../learner/
 import type { ReviewItem } from '../review/items';
 import type { Sprint } from '../sprint/engine';
 import { db, type Profile } from '../storage/db';
-import { activeSprint, loadReviews } from './services';
+import { activeSprint, evidenceProjection, loadReviews, reconcile } from './services';
+import type { AttemptClassification, SkillEvidence } from '../evidence/policy';
 
 export type Route =
   | { name: 'today' }
@@ -14,7 +15,13 @@ export type Route =
   | { name: 'review'; sessionId?: string; attemptId?: string }
   | { name: 'profile' }
   | { name: 'device' }
-  | { name: 'exam'; sessionId: string; taskRef?: { sprintId: string; taskId: string } };
+  | { name: 'exam'; sessionId: string; taskRef?: { sprintId: string; taskId: string } }
+  | { name: 'workspace' }
+  | { name: 'kit'; kitId?: string; artifactId?: string }
+  | { name: 'lesson'; runId: string; evidenceAttemptId?: string }
+  | { name: 'coach' }
+  | { name: 'progress' }
+  | { name: 'retest_brief'; planId: string; taskRef?: { sprintId: string; taskId: string } };
 
 export interface AppState {
   loading: boolean;
@@ -24,6 +31,9 @@ export interface AppState {
   allOutcomes: VerifiedOutcome[];
   /** Latest outcomes that count as learner evidence (debug-timed sessions excluded). Use for coaching/ability. */
   evidence: VerifiedOutcome[];
+  /** Evidence Policy projection: per-metric SkillEvidence and per-attempt eligibility. */
+  skillEvidence: SkillEvidence[];
+  classifications: AttemptClassification[];
   reviews: ReviewItem[];
   sprints: Sprint[];
   sprint: Sprint | null;
@@ -38,13 +48,13 @@ const Ctx = createContext<AppState | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<Omit<AppState, 'go' | 'refresh' | 'saveProfile' | 'route'>>({
-    loading: true, profile: null, sessions: [], outcomes: [], allOutcomes: [], evidence: [], reviews: [], sprints: [], sprint: null, skills: [],
+    loading: true, profile: null, sessions: [], outcomes: [], allOutcomes: [], evidence: [], skillEvidence: [], classifications: [], reviews: [], sprints: [], sprint: null, skills: [],
   });
   const [route, setRoute] = useState<Route>({ name: 'today' });
 
   const refresh = useCallback(async () => {
-    const [profile, sessions, allOutcomes, reviews, sprint] = await Promise.all([
-      db.getProfile(), db.listSessions(), db.listOutcomes(), loadReviews(), activeSprint(),
+    const [profile, sessions, allOutcomes, reviews, sprint, proj] = await Promise.all([
+      db.getProfile(), db.listSessions(), db.listOutcomes(), loadReviews(), activeSprint(), evidenceProjection(),
     ]);
     const sprints = await db.listSprints();
     // Exclude debug-timed sessions from the learner model.
@@ -52,11 +62,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const real = allOutcomes.filter((o) => !debugSessions.has(o.session_id));
     setState({
       loading: false, profile: profile ?? null, sessions, allOutcomes, outcomes: latestOutcomes(allOutcomes),
-      evidence: latestOutcomes(real), reviews, sprints, sprint, skills: computeSkillStates(real),
+      evidence: latestOutcomes(real), skillEvidence: proj.evidence, classifications: proj.classifications,
+      reviews, sprints, sprint, skills: computeSkillStates(proj.evidence),
     });
   }, []);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  // Startup: reconcile interrupted writes (orphan media, unscored answers), then load.
+  useEffect(() => { void reconcile().catch(() => undefined).then(refresh); }, [refresh]);
   useEffect(() => {
     const h = () => { void refresh(); };
     window.addEventListener('pte:outcomes-changed', h);

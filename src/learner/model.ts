@@ -1,23 +1,33 @@
 /**
- * Learner skill state derived purely from VerifiedOutcomes (PRD §8 能力档案).
- * Samples below MIN_SAMPLES are reported as `unknown` rather than a guessed value.
+ * Learner skill state derived from per-metric SkillEvidence (M2 §09, H2).
+ * - Each skill reads only its own observable metric (e.g. RS ordered match → speaking.content), never a composite score.
+ * - Diagnosis-eligible evidence (training and strict) gives the learning estimate; strict, unassisted, first-seen evidence
+ *   is counted separately as the comparable measure.
+ * - Samples below MIN_SAMPLES are `unknown`, not a guessed value. Values from different metric versions are not mixed.
  */
 import { SKILL_LABELS, type SkillId } from '../exams/pte-academic/spec';
 import type { Confidence, VerifiedOutcome } from '../assessment/types';
-import { getQuestion } from '../exams/pte-academic/bank';
+import type { SkillEvidence } from '../evidence/policy';
 
 export const MIN_SAMPLES = 3;
 
 export interface SkillState {
   skill: SkillId;
   label: string;
+  /** Diagnosis-eligible samples. */
   evidenceCount: number;
+  /** Strict, unassisted, first-seen samples (baseline/retest-grade). */
+  comparableCount: number;
   lastAt: number | null;
-  /** Mean practice score 0–1 over recent evidence; null when unknown. */
+  /** Mean of the skill's metric over recent diagnosis-eligible evidence (0–1, internal unit); null when unknown. */
   estimate: number | null;
+  /** Mean over comparable (strict) evidence only. */
+  comparableEstimate: number | null;
+  metricIds: string[];
   confidence: Confidence | 'unknown';
-  /** Difference between the latest half and earlier half of evidence; null if insufficient. */
   trend: number | null;
+  /** Assisted / practice share of the evidence (shown as a familiarity label). */
+  assistedShare: number;
 }
 
 export function latestOutcomes(outcomes: VerifiedOutcome[]): VerifiedOutcome[] {
@@ -29,30 +39,29 @@ export function latestOutcomes(outcomes: VerifiedOutcome[]): VerifiedOutcome[] {
   return [...byAttempt.values()].sort((a, b) => a.created_at - b.created_at);
 }
 
-export function computeSkillStates(outcomes: VerifiedOutcome[]): SkillState[] {
-  const latest = latestOutcomes(outcomes).filter((o) => o.practice_score != null);
-  const bySkill = new Map<SkillId, VerifiedOutcome[]>();
-  for (const o of latest) {
-    const qid = o.question_id.split('@')[0];
-    let skills: SkillId[] = [];
-    try { skills = getQuestion(qid).skills; } catch { continue; }
-    for (const s of skills) {
-      if (!bySkill.has(s)) bySkill.set(s, []);
-      bySkill.get(s)!.push(o);
-    }
-  }
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+export function computeSkillStates(evidence: readonly SkillEvidence[]): SkillState[] {
   return (Object.keys(SKILL_LABELS) as SkillId[]).map((skill) => {
-    const list = bySkill.get(skill) ?? [];
-    const recent = list.slice(-10);
+    const all = evidence.filter((e) => e.skillId === skill && e.applicability.diagnosis).sort((a, b) => a.observedAt - b.observedAt);
+    // Use the dominant metric version per metric id; other versions are not comparable (M2 §09 version segments).
+    const list = all;
+    const comparable = list.filter((e) => e.applicability.baseline);
     const n = list.length;
+    const metricIds = [...new Set(list.map((e) => e.metricId))];
+    const assistedShare = n ? list.filter((e) => e.mode === 'practice' || e.labels.length > 0).length / n : 0;
+    const base = { skill, label: SKILL_LABELS[skill], evidenceCount: n, comparableCount: comparable.length, metricIds, assistedShare };
     if (n < MIN_SAMPLES) {
-      return { skill, label: SKILL_LABELS[skill], evidenceCount: n, lastAt: list.at(-1)?.created_at ?? null, estimate: null, confidence: 'unknown', trend: null };
+      return { ...base, lastAt: list.at(-1)?.observedAt ?? null, estimate: null, comparableEstimate: null, confidence: 'unknown', trend: null };
     }
-    const mean = (xs: VerifiedOutcome[]) => xs.reduce((a, o) => a + (o.practice_score ?? 0), 0) / xs.length;
+    const recent = list.slice(-10);
     const half = Math.floor(recent.length / 2);
-    const trend = recent.length >= 4 ? mean(recent.slice(half)) - mean(recent.slice(0, half)) : null;
-    const lowConf = recent.filter((o) => o.confidence === 'low').length / recent.length;
-    const confidence: Confidence = n >= 8 && lowConf < 0.3 ? 'high' : lowConf > 0.6 ? 'low' : 'medium';
-    return { skill, label: SKILL_LABELS[skill], evidenceCount: n, lastAt: list.at(-1)!.created_at, estimate: mean(recent), confidence, trend };
+    const trend = recent.length >= 4 ? mean(recent.slice(half).map((e) => e.value)) - mean(recent.slice(0, half).map((e) => e.value)) : null;
+    const lowConf = recent.filter((e) => e.confidence === 'low').length / recent.length;
+    const confidence: Confidence = comparable.length >= 3 && n >= 8 && lowConf < 0.3 ? 'high' : lowConf > 0.6 || comparable.length === 0 ? 'low' : 'medium';
+    return {
+      ...base, lastAt: list.at(-1)!.observedAt, estimate: mean(recent.map((e) => e.value)),
+      comparableEstimate: comparable.length >= MIN_SAMPLES ? mean(comparable.slice(-10).map((e) => e.value)) : null, confidence, trend,
+    };
   });
 }

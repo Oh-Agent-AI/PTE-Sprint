@@ -111,14 +111,15 @@ export async function startRecording(opts: { maxMs: number; silenceStopMs: numbe
       const durationMs = performance.now() - startedAt;
       const blob = new Blob(chunks, { type: rec.mimeType || mime || 'audio/webm' });
       const analysis = blob.size ? await decodeAnalysis(blob) : null;
-      resolve({ blob: blob.size ? blob : null, mime: blob.type, durationMs, endedBy: blob.size ? endedBy : 'no_audio', analysis });
+      resolve({ blob: blob.size ? blob : null, mime: blob.type, durationMs, endedBy: endedBy === 'device_error' ? 'device_error' : blob.size ? endedBy : 'no_audio', analysis, error: endedBy === 'device_error' ? '输入设备断开或权限被撤销' : undefined });
     };
     rec.onerror = () => {
       resolve({ blob: null, mime: '', durationMs: performance.now() - startedAt, endedBy: 'device_error', analysis: null, error: 'MediaRecorder error' });
     };
   });
 
-  stream.getAudioTracks().forEach((t) => { t.onended = () => doStop('user'); });
+  // Input device unplugged / permission revoked mid-recording: a device error, not a learner stop.
+  stream.getAudioTracks().forEach((t) => { t.onended = () => { sharedStream = null; doStop('device_error'); }; });
   rec.start(250);
   return { stop: (r) => doStop(r), done, level: () => current };
 }

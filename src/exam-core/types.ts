@@ -1,7 +1,16 @@
 import type { ItemType } from '../exams/pte-academic/spec';
 
 export type ExamMode = 'strict' | 'practice';
-export type TestKind = 'diagnostic' | 'type_timed' | 'mini_mock' | 'retest' | 'practice';
+export type TestKind = 'diagnostic' | 'type_timed' | 'mini_mock' | 'retest' | 'practice' | 'baseline';
+
+/** Why a session exists in an assessment plan (M2 §09). Set when the paper is assembled; frozen afterwards. */
+export interface AssessmentTag {
+  planId?: string;
+  /** Review item this independent retest targets (H1: a retest counts only for its explicit target). */
+  targetReviewId?: string;
+  targetSkill?: string;
+  role: 'baseline' | 'retest' | 'supplement';
+}
 
 export type Phase =
   | 'preflight'
@@ -30,6 +39,13 @@ export interface Blueprint {
   items: BlueprintItem[];
   /** Absolute time budget for the WFD block, if any (ms). */
   wfdBlockMs?: number;
+  /** Question bank version the paper was drawn from (frozen with the session). */
+  bankVersion?: string;
+  /** Pool the paper was drawn from. */
+  pool?: 'assessment' | 'learning';
+  /** Hash over item ids + versions + asset hashes, checked before start (paper lock). */
+  paperHash?: string;
+  assessment?: AssessmentTag;
 }
 
 export type AnswerPayload =
@@ -62,7 +78,12 @@ export type ExamEventType =
   | 'window.visible'
   | 'session.resumed'
   | 'exam.interrupted'
-  | 'exam.completed';
+  | 'exam.completed'
+  | 'item.exposed'
+  | 'audio.failed'
+  | 'recording.failed'
+  | 'callback.stale_ignored'
+  | 'exam.start_refused';
 
 export interface SubmittedAnswer {
   attempt_id: string;
@@ -112,4 +133,15 @@ export interface ExamSession {
    * comparable and are excluded from the learner model and review queue.
    */
   timeScale?: number;
+  /**
+   * Optimistic-concurrency revision, incremented by every persisted transition (commitTransition).
+   * Absent on sessions created before M2 hardening (treated as legacy provenance).
+   */
+  revision?: number;
+  /** Per-item anomalies (audio failure, recording failure, interruption) — scoped evidence exclusions. */
+  itemAnomalies?: Record<number, string[]>;
+  /** Created under the CI virtual-device harness (never by the product). */
+  synthetic?: boolean;
+  /** Item index → time it was first exposed (rendered / played) to the learner. */
+  exposedAt?: Record<number, number>;
 }

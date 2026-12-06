@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { startTranscriber, type LiveTranscriber } from '../../audio/asr';
-import { startRecording, type ActiveRecording } from '../../audio/recorder';
+import { releaseMic, startRecording, type ActiveRecording } from '../../audio/recorder';
 import { speak, type SpeakHandle } from '../../audio/tts';
 import { createMonotonicClock } from '../../exam-core/clock';
 import { newId } from '../../exam-core/ids';
@@ -8,7 +8,9 @@ import * as rt from '../../exam-core/session';
 import type { ExamSession } from '../../exam-core/types';
 import { getQuestion } from '../../exams/pte-academic/bank';
 import { ITEM_SPECS } from '../../exams/pte-academic/spec';
-import { completeTask, scoreAnswerNow, scoreSession } from '../../app/services';
+import { completeTask, exposureRecords, scoreAnswerNow, scoreSession } from '../../app/services';
+import { verifyPaper } from '../../app/blueprints';
+import { CommitConflict, DEVICE_CHECK_FRESH_MS } from '../../storage/db';
 import { useApp } from '../../app/store';
 import { db } from '../../storage/db';
 import type { VerifiedOutcome } from '../../assessment/types';
@@ -17,6 +19,8 @@ import { debugBus } from '../../debug/DebugPanel';
 import { getDebug } from '../../debug/settings';
 
 const clock = createMonotonicClock();
+/** One holder id per window: the lease makes a second window read-only for the same session (M2 §08). */
+const WINDOW_ID = newId('win');
 
 function fmt(ms: number | null) {
   if (ms == null) return '--:--';
@@ -35,6 +39,8 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
   const [finishing, setFinishing] = useState(false);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState<string | null>(null);
+  const [startRefused, setStartRefused] = useState<string[] | null>(null);
   const sref = useRef<ExamSession | null>(null);
   const queue = useRef(Promise.resolve());
   const audioStarted = useRef<string | null>(null);
@@ -49,22 +55,42 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
   const speakH = useRef<SpeakHandle | null>(null);
   const assistance = useRef<string[]>([]);
 
-  /** Serialised transition: compute → persist → render. Persistence happens before UI state changes. */
+  /**
+   * Serialised transition: compute → atomic commit (snapshot + events + exposures + recording binding, revision- and
+   * lease-checked) → render. The UI never shows a transition the store has not confirmed.
+   */
   const apply = useCallback((fn: (s: ExamSession, t: number) => rt.Transition | ExamSession) => {
     queue.current = queue.current.then(async () => {
       const cur = sref.current;
-      if (!cur) return;
+      if (!cur || readOnlyRef.current) return;
       const r = fn(cur, clock.now());
       const tr: rt.Transition = 'session' in r ? r : { session: r, events: [] };
       if (tr.session === cur && tr.events.length === 0) return;
-      await db.appendEvents(tr.events);
-      await db.saveSession(tr.session);
-      sref.current = tr.session;
-      setSession(tr.session);
-      if (getDebug().enabled) debugBus.publish(tr.session);
+      const newlyExposed = Object.keys(tr.session.exposedAt ?? {}).map(Number).filter((i) => cur.exposedAt?.[i] == null);
+      try {
+        const saved = await db.commitTransition({
+          session: tr.session, events: tr.events, expectedRevision: cur.revision ?? 0, holder: WINDOW_ID,
+          exposures: exposureRecords(tr.session, newlyExposed, tr.session.sequence),
+        });
+        sref.current = saved;
+        setSession(saved);
+        if (getDebug().enabled) debugBus.publish(saved);
+      } catch (e) {
+        if (e instanceof CommitConflict && (e.code === 'lease_held' || e.code === 'revision_conflict')) {
+          // Another window owns this session (or moved it on): stop writing, reload the stored truth read-only.
+          readOnlyRef.current = true;
+          setReadOnly(e.code === 'lease_held' ? '此考试正在另一个窗口进行。本窗口为只读，不能提交作答。' : '考试状态已在别处更新，本窗口已停止写入并重新加载。');
+          speakH.current?.cancel(); activeRec.current?.stop('user');
+          const fresh = await db.getSession(cur.id);
+          if (fresh) { sref.current = fresh; setSession(fresh); }
+        } else {
+          setError(`保存失败，本步未生效：${String(e)}`);
+        }
+      }
     }).catch((e) => setError(String(e)));
     return queue.current;
   }, []);
+  const readOnlyRef = useRef(false);
 
   // Load + resume.
   useEffect(() => {
@@ -75,9 +101,18 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
       sref.current = s;
       setSession(s);
       setDraft(s.drafts[s.currentIndex] ?? '');
+      if (s.status === 'in_progress') {
+        const ok = await db.acquireLease(s.id, WINDOW_ID);
+        if (!ok) { readOnlyRef.current = true; setReadOnly('此考试正在另一个窗口进行。本窗口为只读，不能提交作答。'); return; }
+      }
       if (s.startedAt != null && s.status === 'in_progress') await apply((x, t) => rt.resume(x, t));
     })();
-    return () => { alive = false; speakH.current?.cancel(); activeRec.current?.stop('user'); };
+    // Renew the lease while this window is alive.
+    const renew = setInterval(() => { const c = sref.current; if (c?.status === 'in_progress' && !readOnlyRef.current) void db.acquireLease(c.id, WINDOW_ID); }, 3000);
+    return () => {
+      alive = false; clearInterval(renew); speakH.current?.cancel(); activeRec.current?.stop('user'); releaseMic();
+      if (!readOnlyRef.current) void db.releaseLease(sessionId, WINDOW_ID);
+    };
   }, [sessionId, apply]);
 
   // Clock tick: absolute deadlines, so a throttled background tab catches up on return.
@@ -104,9 +139,16 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
     if (!session || session.phase !== 'stimulus' || !question) return;
     if (audioStarted.current === key) return;
     audioStarted.current = key;
-    const h = speak(question.text);
+    const ref: rt.CallbackRef = { index: session.currentIndex, attemptId: session.attemptIds[session.currentIndex] };
+    const h = speak(question.text, { testQuestionId: question.id });
     speakH.current = h;
-    void h.done.then((r) => { if (r !== 'cancelled') void apply((x, t) => rt.audioCompleted(x, t)); });
+    // Only a real `ended` advances normally. error/watchdog → anomaly path (item flagged AUDIO_INVALID, not replayed);
+    // cancelled (we left, or the item changed) never advances. The ref discards late callbacks from an old item.
+    void h.done.then((r) => {
+      if (r === 'cancelled') return;
+      if (r === 'ended') void apply((x, t) => rt.audioCompleted(x, t, ref));
+      else { setError(r === 'error' ? '音频播放失败：本题已标记为音频异常，不计入基线/复测。' : '音频没有正常结束（超时）：本题已标记为音频异常。'); void apply((x, t) => rt.audioFailed(x, t, r, ref)); }
+    });
   }, [session, question, key, apply]);
 
   const finishRecording = useCallback(async (idx: number, attemptKey: string, rec: ActiveRecording, asr: LiveTranscriber | null) => {
@@ -114,18 +156,24 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
     setRecState('saving');
     const transcript = asr ? await asr.stop() : '';
     const cur = sref.current;
-    if (!cur || recStarted.current !== attemptKey || exiting.current || cur.status !== 'in_progress') { setRecState('idle'); return; }
+    const attemptId = attemptKey.split(':')[1];
+    if (!cur || recStarted.current !== attemptKey || exiting.current || cur.status !== 'in_progress') {
+      // Late recorder from an earlier item/attempt: log it, never submit or store its media.
+      if (cur && cur.status === 'in_progress' && !exiting.current) void apply((x, t) => rt.submit(x, idx, { kind: 'audio', recordingId: null, durationMs: 0, endedBy: 'user' }, t, [], attemptId));
+      setRecState('idle'); return;
+    }
     let recordingId: string | null = null;
     if (res.blob) {
+      // Written as `temp`; bound to the answer inside the submit commit. Orphans are collected at startup.
       recordingId = newId('rec');
-      await db.saveRecording(recordingId, res.blob, { sessionId: cur.id, attemptId: cur.attemptIds[idx], mime: res.mime, createdAt: Date.now() });
+      await db.saveRecording(recordingId, res.blob, { sessionId: cur.id, attemptId, mime: res.mime, createdAt: Date.now() });
     }
     activeRec.current = null; activeAsr.current = null;
     setRecState('idle'); setLevel(0);
-    if (res.error) setError(`录音设备异常：${res.error}`);
+    if (res.error) setError(`录音设备异常：${res.error}。本题已标记，不计入基线/复测。`);
     await apply((x, t) => rt.submit(x, idx, {
       kind: 'audio', recordingId, durationMs: Math.round(res.durationMs), endedBy: res.endedBy, liveTranscript: transcript || undefined,
-    }, t, assistance.current));
+    }, t, assistance.current, attemptId));
   }, [apply]);
 
   // Recording for spoken items.
@@ -140,7 +188,7 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
     pendingStop.current = false;
     void startRecording({ maxMs, silenceStopMs: spec.silenceStopMs ?? 3000, onLevel: setLevel }).then((rec) => {
       activeRec.current = rec;
-      activeAsr.current = startTranscriber();
+      activeAsr.current = startTranscriber(item.questionId);
       void finishRecording(idx, key, rec, activeAsr.current);
       if (pendingStop.current) { pendingStop.current = false; rec.stop('user'); }
     });
@@ -162,6 +210,7 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
   useEffect(() => {
     if (!session || session.phase !== 'completed' || finishing || exiting.current) return;
     setFinishing(true);
+    releaseMic();
     void (async () => {
       if (taskRef) await completeTask(taskRef.sprintId, taskRef.taskId, session.id);
       // Scoring (incl. on-device speech recognition) runs in the background; the report shows "处理中" until done.
@@ -177,7 +226,20 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
   const blockRemaining = session.wfdBlockDeadline != null ? Math.max(0, session.wfdBlockDeadline - now) : null;
   const total = session.blueprint.items.length;
 
-  /** Leave practice early: keep + score what was submitted, never resume this session. */
+  /** Strict start gate: valid device check + paper lock (versions/hashes) — otherwise refused and logged. */
+  const startExam = async () => {
+    const reasons: string[] = [];
+    if (strict) {
+      const pc = app.profile?.deviceCheck;
+      if (!pc) reasons.push('device_check_missing');
+      else if (Date.now() - pc.passedAt > DEVICE_CHECK_FRESH_MS) reasons.push('device_check_stale');
+      reasons.push(...verifyPaper(session.blueprint));
+    }
+    setStartRefused(reasons.length ? reasons : null);
+    await apply((x, t) => rt.start(x, t, { ok: reasons.length === 0, reasons }));
+  };
+
+  /** Leave early: keep + score what was submitted, never resume this session. */
   const exitPractice = async () => {
     exiting.current = true;
     stopRecording();
@@ -217,7 +279,9 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
         {header}
         <div className="exam-body col">
           <h1>{session.blueprint.title}</h1>
-          <p className="muted">共 {total} 题 · 规则版本 {session.specVersion}</p>
+          <p className="muted">共 {total} 题 · 规则版本 {session.specVersion} · 题库 {session.blueprint.bankVersion ?? 'legacy'} · 试卷 {session.blueprint.paperHash ?? '—'}</p>
+          {readOnly && <div className="notice bad" role="alert">{readOnly}</div>}
+          {startRefused && <div className="notice bad" role="alert">无法开始严格考试：{startRefused.map((r) => ({ device_check_missing: '尚未通过设备检测', device_check_stale: '设备检测已超过 7 天，请重新检测', paper_hash_mismatch: '试卷校验失败' } as Record<string, string>)[r] ?? r).join('；')}。<button className="ghost" onClick={() => app.go({ name: 'device' })}>去设备检测</button></div>}
           {strict ? (
             <div className="notice">严格模式：开始后计时不会暂停；音频只播放一次；不能重做；AI 教练、提示与解析全部关闭。切换窗口会被记录。考试结束后统一生成报告。</div>
           ) : (
@@ -234,7 +298,7 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
           </div>
           <div className="row">
             <button onClick={() => app.go({ name: 'test' })}>返回</button>
-            <button className="primary" onClick={() => apply((x, t) => rt.start(x, t))}>开始</button>
+            <button className="primary" disabled={!!readOnly} onClick={startExam}>开始</button>
           </div>
         </div>
       </div>
@@ -295,7 +359,8 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
           />
         )}
         {item.type === 'WFD' && <div className="small muted" style={{ marginTop: 6 }}>Total word count: {draft.trim() ? draft.trim().split(/\s+/).length : 0}</div>}
-        {error && <div className="notice bad" style={{ marginTop: 14 }}>{error}</div>}
+        {readOnly && <div className="notice bad" role="alert" style={{ marginTop: 14 }}>{readOnly}</div>}
+        {error && <div className="notice bad" role="alert" style={{ marginTop: 14 }}>{error}</div>}
 
         {!strict && (
           <div className="card flat" style={{ marginTop: 22 }}>
@@ -307,7 +372,7 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
                 <button onClick={() => { assistance.current.push('skip_prepare'); void apply((x, t) => rt.skipPrepare(x, t)); }}>跳过等待</button>
               )}
               {item.type !== 'RA' && (
-                <button onClick={() => { assistance.current.push('replay'); speak(question.text); }}>重播音频</button>
+                <button onClick={() => { assistance.current.push('replay'); speak(question.text, { testQuestionId: question.id }); }}>重播音频</button>
               )}
               {item.type !== 'RA' && <button onClick={() => { assistance.current.push('slow_replay'); speak(question.text, { rate: 0.7 }); }}>慢速播放</button>}
               {session.phase === 'submitted' && (

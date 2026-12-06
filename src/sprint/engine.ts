@@ -8,6 +8,8 @@ import { newId } from '../exam-core/ids';
 import type { ItemType, SkillId } from '../exams/pte-academic/spec';
 import type { SkillState } from '../learner/model';
 import type { ReviewItem } from '../review/items';
+import type { SprintOutcome } from './assessment';
+import { fnv1a, stableStringify } from '../content/hash';
 
 export type SprintStatus = 'draft' | 'active' | 'assessment_due' | 'assessing' | 'reviewing' | 'completed' | 'next_sprint' | 'paused' | 'cancelled' | 'incomplete';
 
@@ -20,7 +22,7 @@ export interface Goal {
   timezone: string;
 }
 
-export type TaskKind = 'diagnostic' | 'practice' | 'review' | 'retest' | 'stage_test' | 'device_check' | 'lesson';
+export type TaskKind = 'diagnostic' | 'practice' | 'review' | 'retest' | 'stage_test' | 'device_check' | 'lesson' | 'baseline';
 
 export interface SprintTask {
   id: string;
@@ -36,6 +38,8 @@ export interface SprintTask {
   status: 'todo' | 'done' | 'skipped' | 'postponed';
   completedAt?: number;
   linkedSessionId?: string;
+  /** Lesson definition to run (kind 'lesson'). */
+  lessonId?: string;
 }
 
 export interface Sprint {
@@ -51,6 +55,18 @@ export interface Sprint {
   appliedAt: number | null;
   /** Previous sprint version this one replaces (audit trail). */
   supersedes: string | null;
+  /** M2: stage goal and the assessment plan that judges it (frozen at activation). */
+  goalText?: string;
+  targetSkillIds?: SkillId[];
+  assessmentPlanId?: string | null;
+  /** Hash of the candidate content the learner saw; confirmation must present the same hash. */
+  candidateHash?: string;
+  /** Candidate expiry; an expired candidate cannot be applied. */
+  expiresAt?: number;
+  /** Goal revision this plan was built against. */
+  goalRevision?: number;
+  /** Why the previous sprint ended (for history). */
+  closedReason?: string;
 }
 
 export const TASK_MINUTES: Record<ItemType, number> = { RA: 1.5, RS: 0.75, WFD: 1 };
@@ -195,10 +211,33 @@ function task(day: number, kind: TaskKind, rest: Omit<SprintTask, 'id' | 'day' |
   return { id: newId('tsk'), day, kind, status: 'todo', ...rest };
 }
 
+/** Hash over the parts of a candidate the learner reviews (tasks, focus, goal, plan binding). */
+export function candidateHashOf(c: Sprint): string {
+  return fnv1a(stableStringify({ v: c.version, d: c.days, s: c.startDate, f: c.focusSkills, g: c.goalText, p: c.assessmentPlanId ?? null, sup: c.supersedes, t: c.tasks.map((t) => [t.day, t.kind, t.itemType, t.count, t.title, t.minutes, t.lessonId]) }));
+}
+
+export function sealCandidate(c: Sprint, now: number, ttlMs: number): Sprint {
+  const sealed = { ...c, expiresAt: now + ttlMs };
+  return { ...sealed, candidateHash: candidateHashOf(sealed) };
+}
+
 /** Confirm a candidate. Idempotent; returns null for an already-applied or cancelled candidate. */
 export function applySprint(candidate: Sprint, now: number): Sprint | null {
   if (candidate.status !== 'draft') return null;
   return { ...candidate, status: 'active', appliedAt: now };
+}
+
+export type ApplyRejection = 'not_draft' | 'expired' | 'hash_mismatch' | 'stale_base';
+/**
+ * Trusted confirmation (M2 §06 apply_sprint_update): bound to the candidate hash the learner saw, the plan version it
+ * was built on and an expiry. The model never holds this; only the client's confirm button calls it.
+ */
+export function confirmCandidate(candidate: Sprint, presentedHash: string, current: Sprint | null, now: number): { sprint: Sprint } | { rejected: ApplyRejection } {
+  if (candidate.status !== 'draft') return { rejected: 'not_draft' };
+  if (candidate.expiresAt != null && now > candidate.expiresAt) return { rejected: 'expired' };
+  if (!candidate.candidateHash || candidate.candidateHash !== presentedHash || candidateHashOf(candidate) !== presentedHash) return { rejected: 'hash_mismatch' };
+  if ((current?.id ?? null) !== (candidate.supersedes ?? null)) return { rejected: 'stale_base' };
+  return { sprint: { ...candidate, status: 'active', appliedAt: now } };
 }
 
 export function dayIndex(sprint: Sprint, today: Date): number {
@@ -225,12 +264,24 @@ export function sprintProgress(sprint: Sprint): { done: number; total: number } 
   return { done: sprint.tasks.filter((t) => t.status === 'done').length, total };
 }
 
-/** Advance status when the final stage test is done. */
-export function evaluateSprintStatus(sprint: Sprint, today: Date): SprintStatus {
-  if (sprint.status !== 'active' && sprint.status !== 'assessment_due') return sprint.status;
+/**
+ * Sprint status. With an assessment plan, the stage verdict is projected from the SprintOutcome only:
+ *   retest task done but outcome missing/insufficient → assessing (scoring or missing samples);
+ *   outcome with a verdict → reviewing. Task completion alone never declares the stage assessed.
+ * Overdue without the stage test → incomplete.
+ */
+export function evaluateSprintStatus(sprint: Sprint, today: Date, outcome: SprintOutcome | null = null): SprintStatus {
+  if (!['active', 'assessment_due', 'assessing'].includes(sprint.status)) return sprint.status;
   const stage = sprint.tasks.find((t) => t.kind === 'stage_test');
-  if (stage?.status === 'done') return 'reviewing';
-  if (dayIndex(sprint, today) >= sprint.days - 1) return 'assessment_due';
+  const day = dayIndex(sprint, today);
+  if (stage?.status === 'done') {
+    if (!sprint.assessmentPlanId) return 'reviewing';
+    if (outcome && outcome.improvementStatus !== 'insufficient_evidence') return 'reviewing';
+    if (outcome && outcome.retest.valid >= outcome.retest.required && outcome.baseline.valid < outcome.baseline.required) return 'reviewing';
+    return 'assessing';
+  }
+  if (day >= sprint.days + 2) return 'incomplete';
+  if (day >= sprint.days - 1) return 'assessment_due';
   return 'active';
 }
 
@@ -239,12 +290,14 @@ export const DEVICE_CHECK_VALID_MS = 7 * 86_400_000;
 /** Minimal session facts needed to credit a task (kept structural to avoid importing exam-core here). */
 export interface CompletedSessionFacts {
   id: string;
-  kind: 'diagnostic' | 'type_timed' | 'mini_mock' | 'retest' | 'practice';
+  kind: 'diagnostic' | 'type_timed' | 'mini_mock' | 'retest' | 'practice' | 'baseline';
   mode: 'strict' | 'practice';
   status: string;
   timeScale?: number;
   completedAt: number | null;
   answered: { type: 'RA' | 'RS' | 'WFD' }[];
+  planId?: string;
+  role?: 'baseline' | 'retest' | 'supplement';
 }
 
 /**
@@ -273,7 +326,9 @@ export function creditTasks(sprint: Sprint, sessions: CompletedSessionFacts[], d
     const match = eligible.find((s) => {
       if (used.has(s.id)) return false;
       if (t.kind === 'diagnostic') return s.mode === 'strict' && s.status === 'completed' && (s.kind === 'diagnostic' || s.kind === 'mini_mock');
-      if (t.kind === 'stage_test') return s.mode === 'strict' && s.status === 'completed' && s.kind === 'retest';
+      if (t.kind === 'baseline') return s.mode === 'strict' && s.status === 'completed' && s.role === 'baseline' && (!sprint.assessmentPlanId || s.planId === sprint.assessmentPlanId);
+      // With a plan, only that plan's retest session completes the stage test.
+      if (t.kind === 'stage_test') return s.mode === 'strict' && s.status === 'completed' && s.kind === 'retest' && (!sprint.assessmentPlanId || (s.planId === sprint.assessmentPlanId && s.role !== 'baseline'));
       if (t.kind === 'practice' && t.itemType) return s.answered.filter((a) => a.type === t.itemType).length >= (t.count ?? 1);
       return false;
     });

@@ -166,3 +166,70 @@ describe('abandon', () => {
     expect(rt.abandon(s, T0 + 1_000).session.comparable).toBe(false);
   });
 });
+
+describe('H3 audio anomalies and stale callbacks', () => {
+  const rsStim = () => {
+    let s = rt.createSession(bp(['RS', 'RS']), 'strict', 'u', T0);
+    s = run(s, (x) => rt.start(x, T0));
+    s = run(s, (x) => rt.tick(x, T0 + 3_000));
+    expect(s.phase).toBe('stimulus');
+    return s;
+  };
+  it('error/watchdog does not count as a normal end: item flagged, recording window opened, logged', () => {
+    const s0 = rsStim();
+    const tr = rt.audioFailed(s0, T0 + 9_000, 'watchdog', { index: 0, attemptId: s0.attemptIds[0] });
+    expect(tr.session.phase).toBe('answering');
+    expect(tr.session.itemAnomalies?.[0]).toEqual(['audio_watchdog']);
+    expect(tr.events.map((e) => e.type)).toContain('audio.failed');
+    expect(tr.events.map((e) => e.type)).not.toContain('audio.completed');
+  });
+  it('a late audio.ended from a previous item cannot advance the current item', () => {
+    let s = rsStim();
+    const ref0 = { index: 0, attemptId: s.attemptIds[0] };
+    s = run(s, (x) => rt.audioCompleted(x, T0 + 6_000, ref0));
+    s = run(s, (x) => rt.submit(x, 0, { kind: 'audio', recordingId: 'r', durationMs: 3000, endedBy: 'silence' }, T0 + 9_000));
+    s = run(s, (x) => rt.next(x, T0 + 9_500));
+    s = run(s, (x) => rt.tick(x, T0 + 12_500));
+    expect(s.phase).toBe('stimulus');
+    const late = rt.audioCompleted(s, T0 + 12_600, ref0);
+    expect(late.rejected).toBe('stale');
+    expect(late.session.phase).toBe('stimulus');
+    expect(late.events[0].type).toBe('callback.stale_ignored');
+  });
+  it('a recorder from an earlier practice attempt cannot submit after retry', () => {
+    let s = rt.createSession(bp(['RS']), 'practice', 'u', T0);
+    s = run(s, (x) => rt.start(x, T0));
+    s = run(s, (x) => rt.tick(x, T0 + 3_000));
+    s = run(s, (x) => rt.audioCompleted(x, T0 + 6_000));
+    const oldAttempt = s.attemptIds[0];
+    s = run(s, (x) => rt.submit(x, 0, { kind: 'audio', recordingId: 'r', durationMs: 3000, endedBy: 'silence' }, T0 + 9_000));
+    s = run(s, (x) => rt.retryItem(x, T0 + 9_500));
+    s = run(s, (x) => rt.tick(x, T0 + 12_500));
+    s = run(s, (x) => rt.audioCompleted(x, T0 + 15_000));
+    const late = rt.submit(s, 0, { kind: 'audio', recordingId: 'old', durationMs: 3000, endedBy: 'silence' }, T0 + 15_100, [], oldAttempt);
+    expect(late.rejected).toBe('stale');
+    expect(late.session.answers[0]).toBeUndefined();
+  });
+  it('device error submit flags the item and emits recording.failed', () => {
+    let s = rsStim();
+    s = run(s, (x) => rt.audioCompleted(x, T0 + 6_000));
+    const tr = rt.submit(s, 0, { kind: 'audio', recordingId: null, durationMs: 100, endedBy: 'device_error' }, T0 + 7_000);
+    expect(tr.session.itemAnomalies?.[0]).toEqual(['recording_failed']);
+    expect(tr.events.map((e) => e.type)).toContain('recording.failed');
+  });
+  it('strict start is refused when preflight fails, and nothing is exposed', () => {
+    const s = rt.createSession(bp(['RS']), 'strict', 'u', T0);
+    const tr = rt.start(s, T0, { ok: false, reasons: ['device_check_missing'] });
+    expect(tr.rejected).toBe('preflight_failed:device_check_missing');
+    expect(tr.session.startedAt).toBeNull();
+    expect(tr.session.exposedAt).toEqual({});
+    expect(tr.events[0].type).toBe('exam.start_refused');
+  });
+  it('opening an item records exposure once, even if never answered', () => {
+    let s = rt.createSession(bp(['RS', 'WFD'], 60_000), 'strict', 'u', T0);
+    const tr = rt.start(s, T0);
+    expect(tr.events.filter((e) => e.type === 'item.exposed')).toHaveLength(1);
+    s = rt.abandon(tr.session, T0 + 1000).session;
+    expect(Object.keys(s.exposedAt!)).toEqual(['0']);
+  });
+});

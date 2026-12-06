@@ -12,9 +12,10 @@ import { alignWords, editDistance, isFunctionWord, tokenize } from './text';
 import { matchContent, type ContentOp } from './content';
 import { assessFluency, type WordTiming } from './fluency';
 import { ukToUs } from './normalize';
+import { orderedMatch, ORDERED_MATCH_VERSION } from './ordered';
 import type { Confidence, ErrorPattern, Metric, VerifiedOutcome } from './types';
 
-export const EVALUATOR_VERSION = 'sprint-eval-0.2.0';
+export const EVALUATOR_VERSION = 'sprint-eval-0.3.0';
 /** Content share of the spoken practice score; the rest is fluency. */
 export const CONTENT_WEIGHT = { RA: 0.55, RS: 0.75 } as const;
 export const RUBRIC_VERSIONS = { WFD: 'wfd-words-v2', RS: 'rs-content-fluency-v2', RA: 'ra-content-fluency-v2' } as const;
@@ -254,6 +255,9 @@ export function scoreSpoken(input: ScoreInput): VerifiedOutcome {
       if (c < 0.5 && input.question.type === 'RS') errors.push({ code: 'incomplete_response', skill: 'listening.recall', fact: '复述内容不足原句一半。' });
       if (m.uncertain.length) uncertainNote = `${m.uncertain.length} 个词识别结果与原词发音接近，按半分计（可能是识别误差，也可能是发音不清）：${m.uncertain.join('，')}`;
       metrics.push({ key: 'content_ratio', label: '内容覆盖', value: round(c), unit: 'ratio', note: tr.engine ?? tr.source });
+      const om = orderedMatch(input.question.text, tr.text);
+      metrics.push({ key: 'ordered_match', label: '有序内容匹配率', value: om.ratio, unit: 'ratio', note: ORDERED_MATCH_VERSION });
+      if (om.inserted) metrics.push({ key: 'inserted_words', label: '额外插入词', value: om.inserted, unit: 'count' });
       if (m.uncertain.length) metrics.push({ key: 'uncertain_words', label: '发音接近词', value: m.uncertain.length, unit: 'count' });
       if (tr.source === 'self_check') {
         confidence = 'low';
@@ -271,7 +275,7 @@ export function scoreSpoken(input: ScoreInput): VerifiedOutcome {
     const why = input.transcriptUnavailableReason ? `（${input.transcriptUnavailableReason}）` : '';
     errors.push({ code: 'transcript_unavailable', skill: 'speaking.content', fact: `当前没有可用的语音转写${why}，内容维度尚未评估。请回放录音并完成自查。` });
   }
-  if (tr?.text.trim()) evidence.push(`transcript:${tr.engine ?? tr.source}`);
+  if (tr?.text.trim()) evidence.push(`transcript:${tr.source === 'self_check' ? 'self_check' : (tr.engine ?? tr.source)}`);
 
   // Per-type weights. RS is primarily a recall task (content dominates); RA content is easy to get right
   // when reading, so fluency carries more weight. Internal weights pending calibration (PRD §9).
