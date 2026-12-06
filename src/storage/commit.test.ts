@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
-import { beforeEach, describe, expect, it } from 'vitest';
-import { CommitConflict, db } from './db';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CommitConflict, db, LEASE_MS } from './db';
 import * as rt from '../exam-core/session';
 import type { Blueprint, ExamSession } from '../exam-core/types';
 import { exposureRecords } from '../app/services';
@@ -40,6 +40,18 @@ describe('H4 transactional commit', () => {
     expect(await db.acquireLease(s0.id, 'w1')).toBe(true);
     expect(await db.acquireLease(s0.id, 'w2')).toBe(false);
     await expect(commit(s0, rt.start(s0, T0), 'w2')).rejects.toMatchObject({ code: 'lease_held' });
+  });
+  it('a crashed holder stops renewing: after LEASE_MS a reloaded window takes over and can commit', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const s0 = await fresh();
+      expect(await db.acquireLease(s0.id, 'crashed')).toBe(true);
+      expect(await db.acquireLease(s0.id, 'reloaded')).toBe(false);
+      vi.setSystemTime(Date.now() + LEASE_MS + 1);
+      expect(await db.acquireLease(s0.id, 'reloaded')).toBe(true);
+      await expect(commit(s0, rt.start(s0, T0), 'reloaded')).resolves.toBeTruthy();
+      expect(await db.acquireLease(s0.id, 'crashed')).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
   it('submit referencing a missing recording aborts; with the temp recording it binds it', async () => {
     let s = await fresh();

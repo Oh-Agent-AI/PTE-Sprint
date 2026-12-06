@@ -29,7 +29,7 @@ try {
   await page.locator('.debug-body pre').filter({ hasText: '"platform": "browser"' }).waitFor();
 
   step('practice RA with accelerated prepare');
-  await page.getByRole('button', { name: 'Learn', exact: true }).click();
+  await page.getByRole('button', { name: '题库 · Learn', exact: true }).click();
   await page.locator('.card', { hasText: 'Read Aloud' }).getByRole('button', { name: '练习 3 题' }).click();
   await page.getByText('调试计时 ×0.1').waitFor();
   await page.getByRole('button', { name: '开始', exact: true }).click();
@@ -47,12 +47,13 @@ try {
   await page.getByRole('button', { name: '退出练习' }).click();
 
   step('debug session excluded from skill profile');
-  await page.getByRole('button', { name: 'Today / Sprint' }).click();
-  const unknowns = await page.locator('table').last().getByText('unknown').count();
+  await page.getByRole('button', { name: '进度', exact: true }).click();
+  await page.getByRole('heading', { name: '能力档案' }).waitFor();
+  const unknowns = await page.locator('table').first().getByText('未知', { exact: true }).count();
   if (unknowns < 5) throw new Error('debug session leaked into skill profile');
 
   step('export with audio → wipe → import');
-  await page.getByRole('button', { name: '我的' }).click();
+  await page.getByRole('button', { name: '设置', exact: true }).click();
   const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '导出我的数据（JSON）' }).click()]);
   const path = await dl.path();
   const dump = JSON.parse(readFileSync(path, 'utf8'));
@@ -66,10 +67,10 @@ try {
   await page.getByText('还不确定').click();
   await page.locator('input[type=checkbox]').last().check();
   await page.getByRole('button', { name: '保存并进入设备检测' }).click();
-  await page.getByRole('button', { name: '我的' }).click();
+  await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.locator('input[type=file]').setInputFiles(path);
   await page.getByText('导入完成').waitFor();
-  await page.getByRole('button', { name: 'Test', exact: true }).click();
+  await page.getByRole('button', { name: '模拟考试', exact: true }).click();
   await page.getByText('Read Aloud 练习').first().waitFor();
   await page.getByText('调试 ×0.1').first().waitFor();
   step('imported recording plays back');

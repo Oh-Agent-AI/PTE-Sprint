@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { newId } from '../../exam-core/ids';
 import { useApp } from '../../app/store';
 import type { Profile } from '../../storage/db';
@@ -13,15 +13,21 @@ export function Onboarding() {
   const [rest, setRest] = useState<number[]>([]);
   const [consent, setConsent] = useState(false);
   const [prior, setPrior] = useState({ on: false, overall: 0, speaking: 0, writing: 0, reading: 0, listening: 0, date: '' });
+  const [tz, setTz] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  // Keep a draft if the learner leaves the setup page (M2 §03).
+  const DRAFT = 'pte-sprint.onboarding-draft';
+  useEffect(() => { try { const d = JSON.parse(localStorage.getItem(DRAFT) ?? 'null'); if (d) { setOverall(d.overall); setSub(d.sub); setExamDate(d.examDate); setUnsure(d.unsure); setMinutes(d.minutes); setRest(d.rest); setTz(d.tz ?? tz); } } catch { /* ignore */ } }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { try { localStorage.setItem(DRAFT, JSON.stringify({ overall, sub, examDate, unsure, minutes, rest, tz })); } catch { /* ignore */ } }, [overall, sub, examDate, unsure, minutes, rest, tz]);
 
   const submit = async () => {
     const p: Profile = {
       key: 'profile', userId: newId('usr'), createdAt: Date.now(), onboarded: true,
-      goal: { overall, ...sub, examDate: unsure || !examDate ? null : examDate, dailyMinutes: minutes, restDays: rest, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      goal: { overall, ...sub, examDate: unsure || !examDate ? null : examDate, dailyMinutes: minutes, restDays: rest, timezone: tz },
       priorScores: prior.on && prior.overall ? [{ overall: prior.overall, speaking: prior.speaking, writing: prior.writing, reading: prior.reading, listening: prior.listening, date: prior.date, source: 'official' }] : [],
       deviceCheck: null, recordingConsent: consent, uiLanguage: 'zh',
     };
     await app.saveProfile(p);
+    try { localStorage.removeItem(DRAFT); } catch { /* ignore */ }
     app.go({ name: 'device' });
   };
 
@@ -46,8 +52,9 @@ export function Onboarding() {
         <h2>2 · 时间</h2>
         <div className="row">
           计划考试日 <input type="date" value={examDate} disabled={unsure} onChange={(e) => setExamDate(e.target.value)} />
-          <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={unsure} onChange={(e) => setUnsure(e.target.checked)} /> 还不确定</label>
+          <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={unsure} onChange={(e) => setUnsure(e.target.checked)} /> 还不确定（日期可跳过）</label>
         </div>
+        <label className="row">时区 <input value={tz} onChange={(e) => setTz(e.target.value)} style={{ width: 200 }} aria-label="时区" /></label>
         <div className="row">每日可用 <input type="number" min={10} max={180} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} style={{ width: 70 }} /> 分钟</div>
         <div className="row">休息日 {days.map((d, i) => (
           <label key={i} className="row" style={{ gap: 2 }}><input type="checkbox" checked={rest.includes(i)} onChange={(e) => setRest(e.target.checked ? [...rest, i] : rest.filter((x) => x !== i))} />周{d}</label>
@@ -74,6 +81,7 @@ export function Onboarding() {
         </label>
       </div>
       <button className="primary" disabled={!consent} onClick={submit}>保存并进入设备检测</button>
+      <p className="small muted">之后可以做约 5 分钟的快速诊断，或跳过诊断先做通用教学（首页会标注“未检测”）。</p>
     </div>
   );
 }

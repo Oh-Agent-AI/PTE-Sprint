@@ -265,8 +265,8 @@ export const db = {
   }),
 
   /** Generic access for M2 stores (plans, sprint outcomes, kits, artifacts, lesson runs, coach runs). */
-  putRow: (store: 'plans' | 'sprintOutcomes' | 'kits' | 'artifacts' | 'lessonRuns' | 'coachRuns', row: { id: string }) => put(store, row),
-  addRow: (store: 'sprintOutcomes', row: { id: string }) => tx(store, 'readwrite', (s) => s.add(row)).then(() => undefined),
+  putRow: <T extends { id: string }>(store: 'plans' | 'sprintOutcomes' | 'kits' | 'artifacts' | 'lessonRuns' | 'coachRuns', row: T) => put(store, row),
+  addRow: <T extends { id: string }>(store: 'sprintOutcomes', row: T) => tx(store, 'readwrite', (s) => s.add(row)).then(() => undefined),
   getRow: <T>(store: 'plans' | 'sprintOutcomes' | 'kits' | 'artifacts' | 'lessonRuns' | 'coachRuns', id: string) => get<T>(store, id),
   listRows: <T>(store: 'plans' | 'sprintOutcomes' | 'kits' | 'artifacts' | 'lessonRuns' | 'coachRuns') => all<T>(store),
   /** Optimistic write for revisioned aggregates (lesson runs, kits): fails when the stored revision differs. */

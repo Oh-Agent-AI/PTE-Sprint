@@ -27,6 +27,7 @@ export function Learn() {
   const [open, setOpen] = useState<ItemType | null>('RS');
   const [msg, setMsg] = useState<string | null>(null);
   const seen = new Set(app.sessions.flatMap((s) => Object.values(s.answers).map((a) => a.questionId)));
+  // Question bank = learning pool only (reserved assessment items are never practised here).
 
   const practice = async (type: ItemType, count: number, unseen = false) => {
     const { sessionId } = await createTest(app.profile!.userId, { kind: 'practice', mode: 'practice', counts: { [type]: count }, requireUnseen: unseen, title: `${ITEM_SPECS[type].name} 练习` });
@@ -42,12 +43,12 @@ export function Learn() {
   return (
     <div className="main">
       <h1>Learn</h1>
-      <p className="muted section">题型课程 → 练习（可重播、重试、立即反馈）→ 无提示限时测试。当前版本覆盖 3 个题型。</p>
+      <p className="muted section">题型课程 → 练习（可重播、重试、立即反馈）→ 无提示限时测试。练习使用学习题库；限时测试和复测使用独立的测评题池，二者不会混用。</p>
       {msg && <div className="notice section">{msg} <button className="ghost" onClick={() => setMsg(null)}>知道了</button></div>}
       <div className="col">
         {(['RA', 'RS', 'WFD'] as const).map((t) => {
-          const total = QUESTION_BANK.filter((q) => q.type === t).length;
-          const done = QUESTION_BANK.filter((q) => q.type === t && seen.has(q.id)).length;
+          const total = QUESTION_BANK.filter((q) => q.type === t && q.pool === 'learning').length;
+          const done = QUESTION_BANK.filter((q) => q.type === t && q.pool === 'learning' && seen.has(q.id)).length;
           const spec = ITEM_SPECS[t];
           return (
             <div key={t} className="card col">

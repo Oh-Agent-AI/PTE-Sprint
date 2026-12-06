@@ -1,7 +1,9 @@
 import { RecordingPlayer } from '../components/RecordingPlayer';
 import { useEffect, useState } from 'react';
 import { createTest } from '../../app/actions';
-import { rescoreWithAsr, rescoreWithSelfCheck } from '../../app/services';
+import { rescoreWithAsr, rescoreWithSelfCheck, retryScoring } from '../../app/services';
+import { REASON_ZH } from '../../evidence/policy';
+import { ensureStudyKit, startLesson } from '../../app/study';
 import { isDesktop } from '../../audio/nativeAsr';
 import { fmtDate, pct, useApp } from '../../app/store';
 import type { ExamEvent, ExamSession } from '../../exam-core/types';
@@ -31,9 +33,17 @@ function ReviewCenter() {
   };
   const retest = async (r: ReviewItem) => {
     if (!app.profile!.deviceCheck) { setMsg('严格复测需要先完成设备检测。'); return; }
-    const { sessionId } = await createTest(app.profile!.userId, { kind: 'retest', mode: 'strict', counts: { [r.type]: 2 }, requireUnseen: true, title: `独立复测 · ${ITEM_SPECS[r.type].name}（未见题）` });
-    if (!sessionId) { setMsg(`${ITEM_SPECS[r.type].name} 已没有未见题，无法进行独立复测。原题重练只算记忆巩固。`); return; }
+    // H1: the retest session explicitly targets this review item; only it receives the results.
+    const { sessionId } = await createTest(app.profile!.userId, { kind: 'retest', mode: 'strict', counts: { [r.type]: 2 }, requireUnseen: true, requireFull: true, title: `独立复测 · ${ITEM_SPECS[r.type].name}（未见题）`, assessment: { role: 'retest', targetReviewId: r.id, targetSkill: r.skill } });
+    if (!sessionId) { setMsg(`缺少可比新题：${ITEM_SPECS[r.type].name} 的未见测评题不足 2 道，无法进行独立复测。原题重练只算记忆巩固。`); return; }
     app.go({ name: 'exam', sessionId });
+  };
+  const kitFrom = async (r: ReviewItem) => {
+    const kit = await ensureStudyKit({ ownerId: app.profile!.userId, sprintId: app.sprint?.id ?? null, planId: app.sprint?.assessmentPlanId ?? null });
+    if (r.type === 'RS') {
+      const run = await startLesson({ ownerId: app.profile!.userId, definitionId: kit.generic ? 'lesson-rs-chunk-ending-generic' : 'lesson-rs-chunk-ending', kitId: kit.id, sprintId: app.sprint?.id ?? null, evidenceAttemptId: r.sourceAttemptId });
+      app.go({ name: 'lesson', runId: run.id, evidenceAttemptId: r.sourceAttemptId });
+    } else app.go({ name: 'kit', kitId: kit.id });
   };
   const correct = async (r: ReviewItem, rejected: boolean, note?: string) => {
     await db.saveReview({ ...r, diagnosisRejected: rejected, learnerNote: note ?? r.learnerNote });
@@ -68,11 +78,13 @@ function ReviewCenter() {
                       <div><button className="ghost small" onClick={() => correct(r, !r.diagnosisRejected)}>{r.diagnosisRejected ? '恢复诊断' : '诊断不准确'}</button></div>
                     </td>
                     <td><span className={`badge ${r.status === 'improved' ? 'ok' : r.status === 'due' || r.status === 'unresolved' ? 'warn' : ''}`}>{STATUS_LABEL[r.status]}</span></td>
-                    <td className="small">{r.independentRetests.length ? r.independentRetests.map((x) => pct(x.score)).join(' / ') : '—'}{r.repeats.length ? <div className="muted">原题重练 {r.repeats.length} 次</div> : null}</td>
+                    <td className="small">{r.independentRetests.length ? r.independentRetests.map((x) => pct(x.score)).join(' / ') : '—'}{r.repeats.length ? <div className="muted">原题重练 {r.repeats.length} 次（巩固）</div> : null}
+                      {(r.rejectedRetests?.length ?? 0) > 0 && <div className="muted" title={r.rejectedRetests!.map((x) => x.reasons.join(',')).join(' | ')}>未计入 {r.rejectedRetests!.length} 次：{[...new Set(r.rejectedRetests!.flatMap((x) => x.reasons))].map((c) => REASON_ZH[c]).join('、')}</div>}</td>
                     <td className="small">{fmtDate(r.dueAt)}</td>
                     <td><div className="col" style={{ gap: 4 }}>
                       <button onClick={() => practiceOriginal(r)}>重练原题</button>
                       <button className="primary" onClick={() => retest(r)}>未见题复测</button>
+                      {r.type === 'RS' && <button className="ghost" onClick={() => kitFrom(r)}>从这条证据开始学习</button>}
                     </div></td>
                   </tr>
                 );
@@ -218,7 +230,24 @@ function SessionReport({ session }: { session: ExamSession }) {
           </div>
           <div className="card col">
             <h3>诊断 {revisions > 1 && <span className="badge">共 {revisions} 个评分版本</span>}</h3>
-            {outcome ? <OutcomeCard o={outcome} /> : <p className="muted">评分处理中…</p>}
+            {outcome ? <OutcomeCard o={outcome} /> : <p className="muted">评分处理中…（作答已保存）</p>}
+            {outcome && (outcome.verification_status === 'failed' || outcome.verification_status === 'partial') && (
+              <div className="row"><button disabled={busy} onClick={async () => { setBusy(true); await retryScoring(session, ans!.attempt_id); await app.refresh(); setBusy(false); }}>重试评分</button><span className="small muted">生成新的评分修订，旧版本保留</span></div>
+            )}
+            {ans && (() => {
+              const c = app.classifications.find((x) => x.attemptId === ans.attempt_id);
+              if (!c) return null;
+              const main = c.evidence.find((e) => e.skillId === 'speaking.content' || e.skillId === 'listening.recall');
+              const reasons = main ? main.reasons.retest : c.reasons.retest;
+              return (
+                <div className="card flat col small">
+                  <strong>证据资格（Evidence Policy）</strong>
+                  <div>学习诊断：{(main ? main.applicability.diagnosis : c.reasons.diagnosis.length === 0) ? '可用' : '不可用'}{main?.labels.length ? `（${main.labels.join('，')}）` : ''}</div>
+                  <div>基线 / 独立复测：{reasons.length === 0 ? <span className="badge ok">可用</span> : <span>不计入 — {reasons.map((r) => REASON_ZH[r]).join('、')}</span>}</div>
+                  {c.evidence.length > 0 && <div className="muted">指标：{c.evidence.map((e) => `${e.metricId} ${Math.round(e.value * 100)}%`).join(' · ')}</div>}
+                </div>
+              );
+            })()}
             {outcome && outcome.errors.some((e) => e.code !== 'transcript_unavailable') && (
               <div className="col">
                 <h3>建议训练</h3>

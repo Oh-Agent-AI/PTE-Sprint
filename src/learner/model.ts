@@ -49,7 +49,7 @@ export function computeSkillStates(evidence: readonly SkillEvidence[]): SkillSta
     const comparable = list.filter((e) => e.applicability.baseline);
     const n = list.length;
     const metricIds = [...new Set(list.map((e) => e.metricId))];
-    const assistedShare = n ? list.filter((e) => e.mode === 'practice' || e.labels.length > 0).length / n : 0;
+    const assistedShare = n ? list.filter((e) => e.mode === 'practice' || e.labels.some((l) => l.startsWith('辅助'))).length / n : 0;
     const base = { skill, label: SKILL_LABELS[skill], evidenceCount: n, comparableCount: comparable.length, metricIds, assistedShare };
     if (n < MIN_SAMPLES) {
       return { ...base, lastAt: list.at(-1)?.observedAt ?? null, estimate: null, comparableEstimate: null, confidence: 'unknown', trend: null };

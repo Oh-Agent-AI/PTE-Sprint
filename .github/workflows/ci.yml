@@ -1,0 +1,36 @@
+name: ci
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Content gate (bank versions, hashes, pool isolation, RS band inventory)
+        run: npm run content:check
+      - run: npx vite build
+      - name: Install Chromium for the acceptance E2E
+        run: npx playwright-core install --with-deps chromium
+      - name: M2 acceptance E2E (virtual device) + web checks
+        run: |
+          export CHROME_PATH=$(node -e "const {chromium}=require('playwright-core');console.log(chromium.executablePath())")
+          node scripts/e2e.mjs
+          node scripts/e2e-web.mjs
+        env:
+          E2E_SHOTS: e2e-artifacts
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: e2e-artifacts
+          if-no-files-found: ignore

@@ -5,8 +5,12 @@
  */
 import { BANK_VERSION, QUESTION_BANK, emptyExposure, poolInventory, validateBank } from '../src/exams/pte-academic/bank';
 import { DEFAULT_TRIAL } from '../src/config/trial';
+import { writeFileSync } from 'node:fs';
 
 const problems = validateBank();
+// Harness fixture: item id → reference text, so the E2E virtual learner can "speak" (npm run content:check -- --json file).
+const ji = process.argv.indexOf('--json');
+if (ji > 0) writeFileSync(process.argv[ji + 1], JSON.stringify(Object.fromEntries(QUESTION_BANK.map((q) => [q.id, q.text]))));
 const inv = poolInventory(emptyExposure());
 if (process.argv.includes('--list')) for (const q of QUESTION_BANK) console.log(`${q.id.padEnd(9)} ${q.pool.padEnd(10)} ${q.band.padEnd(10)} ${String(q.wordCount).padStart(2)}w  ${q.text}`);
 console.log(`bank ${BANK_VERSION}: ${QUESTION_BANK.length} items (${QUESTION_BANK.filter((q) => q.pool === 'assessment').length} assessment / ${QUESTION_BANK.filter((q) => q.pool === 'learning').length} learning)`);

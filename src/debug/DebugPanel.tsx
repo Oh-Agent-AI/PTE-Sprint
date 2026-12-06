@@ -7,6 +7,9 @@ import { OFFICIAL_SPEC_VERSION } from '../exams/pte-academic/spec';
 import { EVALUATOR_VERSION, RUBRIC_VERSIONS } from '../assessment/score';
 import type { ExamEvent } from '../exam-core/types';
 import { db } from '../storage/db';
+import { BANK_VERSION, poolInventory, emptyExposure } from '../exams/pte-academic/bank';
+import { trialConfig } from '../config/trial';
+import { EVIDENCE_POLICY_VERSION } from '../evidence/policy';
 import { getDebug, onDebugChange, setDebug } from './settings';
 
 /** Live exam state published by ExamPlayer while debug is on. */
@@ -103,6 +106,11 @@ export function DebugPanel() {
                 nativeAsr: asr,
                 mediaDevices: !!navigator.mediaDevices?.getUserMedia,
                 timeScaleForNewSessions: dbg.timeScale,
+                bankVersion: BANK_VERSION,
+                evidencePolicy: EVIDENCE_POLICY_VERSION,
+                trial: trialConfig(),
+                assessmentInventory: poolInventory(emptyExposure()),
+                skillEvidenceRows: app.skillEvidence.length,
               }, null, 2)}</pre>
             )}
             {tab === 'exam' && (live ? (

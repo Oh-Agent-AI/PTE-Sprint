@@ -102,15 +102,28 @@ export function ExamPlayer({ sessionId, taskRef }: { sessionId: string; taskRef?
       setSession(s);
       setDraft(s.drafts[s.currentIndex] ?? '');
       if (s.status === 'in_progress') {
-        const ok = await db.acquireLease(s.id, WINDOW_ID);
-        if (!ok) { readOnlyRef.current = true; setReadOnly('此考试正在另一个窗口进行。本窗口为只读，不能提交作答。'); return; }
+        // A live window renews its lease; a crashed/reloaded one stops, so its lease lapses within LEASE_MS.
+        // Keep trying: take over only once nobody renews (crash recovery), stay read-only while another window is alive.
+        let ok = await db.acquireLease(s.id, WINDOW_ID);
+        if (!ok) { readOnlyRef.current = true; setReadOnly('此考试正在另一个窗口进行。本窗口为只读，不能提交作答。（若另一窗口已关闭或崩溃，几秒后会自动接管）'); }
+        while (!ok && alive) {
+          await new Promise((r) => setTimeout(r, 1000));
+          ok = alive && await db.acquireLease(s.id, WINDOW_ID);
+        }
+        if (!alive) return;
+        const fresh = await db.getSession(s.id);
+        if (!fresh || fresh.status !== 'in_progress') { if (fresh) { sref.current = fresh; setSession(fresh); } return; }
+        sref.current = fresh; setSession(fresh);
+        readOnlyRef.current = false; setReadOnly(null);
+        if (fresh.startedAt != null) await apply((x, t) => rt.resume(x, t));
       }
-      if (s.startedAt != null && s.status === 'in_progress') await apply((x, t) => rt.resume(x, t));
     })();
     // Renew the lease while this window is alive.
     const renew = setInterval(() => { const c = sref.current; if (c?.status === 'in_progress' && !readOnlyRef.current) void db.acquireLease(c.id, WINDOW_ID); }, 3000);
+    const onHide = () => { if (!readOnlyRef.current) void db.releaseLease(sessionId, WINDOW_ID); };
+    window.addEventListener('pagehide', onHide);
     return () => {
-      alive = false; clearInterval(renew); speakH.current?.cancel(); activeRec.current?.stop('user'); releaseMic();
+      alive = false; clearInterval(renew); window.removeEventListener('pagehide', onHide); speakH.current?.cancel(); activeRec.current?.stop('user'); releaseMic();
       if (!readOnlyRef.current) void db.releaseLease(sessionId, WINDOW_ID);
     };
   }, [sessionId, apply]);

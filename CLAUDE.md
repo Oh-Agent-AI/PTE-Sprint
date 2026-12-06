@@ -17,8 +17,10 @@ npm run typecheck        # tsc -b
 npm test                 # vitest unit tests
 npx vitest run src/exam-core/session.test.ts      # single file
 npx vitest run -t "submit is idempotent"          # single test by name
-npm run e2e              # build + scripts/e2e.mjs: full loop in Chromium with a fake mic
+npm run content:check    # bank gate: versions/hashes, pool isolation, RS band inventory (`-- --list` prints items)
+npm run e2e              # build + scripts/e2e.mjs: M2 acceptance run in Chromium (fake mic + virtual device hooks)
 npm run e2e:web          # web-only checks: debug panel, ×0.1 timing, export → wipe → import with audio
+npm run ci               # what .github/workflows/ci.yml runs: typecheck, unit, content gate, build, both E2E
 npm run score -- rs-001 "please submit assignment"   # try the scorer from the terminal (`-- list` for ids)
 npm run asr:selftest     # needs a built .app; feeds `say` audio through the real desktop ASR path
 npm run bench            # spoken-scoring benchmark: 300 `say` samples → real on-device ASR → scorer vs ground truth
@@ -26,11 +28,16 @@ npm run bench            # spoken-scoring benchmark: 300 `say` samples → real 
 
 Rerun `npm run bench` after touching `src/assessment/{content,normalize,phonetic,fluency}.ts`, and compare `mae` and `falseMissWords` (v2 baseline on native voices: MAE 0.009, false-miss 20, miss precision 0.976). The `Eddy` (zh_CN) voice can't produce English, so it serves as a garbled-transcript control: it must stay 100% `untrusted` and must never be scored. The corpus is synthetic speech, so it measures the ASR + normalization pipeline, not real learners.
 
-`scripts/e2e.mjs` uses `playwright-core` with a local Chromium (default: the Playwright cache path; override with `CHROME_PATH`). It drives onboarding → device check → Sprint → strict 8-item diagnostic → report → review → unseen retest. Real headset/microphone acceptance still has to be done by hand in the desktop app.
+`scripts/e2e.mjs` uses `playwright-core` with a local Chromium (default: the Playwright cache path; override with `CHROME_PATH`). It runs:
+- A, the three-type strict regression: onboarding → device check → strict 8-item RA/RS/WFD diagnostic.
+- B, the RS loop: confirm the sprint candidate → strict RS baseline → kit → lesson with branches, interrupted by a reload → retest brief → strict unseen RS retest → stage conclusion → Coach draft → next round confirmed.
+- C, fault cases: stimulus error and watchdog, a crash mid-recording, and a two-window lease.
+
+The virtual device is `window.__PTE_TEST_HOOKS__` (`src/testing/hooks.ts`), injected by `addInitScript`. It simulates only the stimulus end and the recognizer text. The text comes from a bank fixture written by `content:check -- --json`. Sessions created under hooks are `synthetic` and get `DEBUG` from the Evidence Policy unless the harness sets `acceptSynthetic`. Screenshots, `report.json` and DB dumps on failure go to `E2E_SHOTS` (default `/tmp/pte_e2e`). Real headset/microphone acceptance still has to be done by hand in the desktop app.
 
 ## Status
 
-The M1 vertical slice is implemented as a local-first desktop app. There is no backend: all data, including recordings, lives in IndexedDB inside the WebView. Item types: RA, RS and WFD, with original content in `src/exams/pte-academic/bank.ts`. Stimulus audio uses the platform `speechSynthesis`.
+The M1 vertical slice, its H1–H6 hardening, and the M2 Repeat Sentence study slice are implemented as a local-first desktop app. The contract is `docs/PTE_SPRINT_M2_STUDY_EXPERIENCE_PRD_V1.0.md`. There is no backend: all data, including recordings, lives in IndexedDB inside the WebView. Item types: RA, RS and WFD, with original content in `src/exams/pte-academic/bank.ts` (`BANK_VERSION`). The bank has two isolated pools. The **assessment** pool is reserved for strict baseline and retest. The **learning** pool (`l*` ids) is for lessons and practice. Every item has a `familyId`, `band` and content/asset hashes. `independentReview` stays `pending` until a human reviews it, which is a release gate. Stimulus audio uses the platform `speechSynthesis`.
 
 **Speech recognition (spoken-item content scoring)** runs only after a recording is finished, never live in the exam UI. It goes `services.spokenEvidence` → `audio/nativeAsr.ts` → Tauri command `speech_transcribe` (`src-tauri/src/speech.rs`; the request body is raw 16 kHz WAV and the header `x-locale` selects the language) → `src-tauri/swift/Speech.swift`. `build.rs` compiles that Swift file with `xcrun swiftc` into a static lib and links Speech.framework, so building needs the Xcode Command Line Tools.
 - **macOS 26+** uses `SpeechAnalyzer` + `SpeechTranscriber`. No permission prompt is needed, but the English model is reserved per app and must be downloaded once through `speech_prepare` (the button on the device-check page). Until then the status is `model: notInstalled`.
@@ -55,7 +62,7 @@ PTE Sprint is an AI-native PTE Academic prep platform built around a **Learn →
 
 ## Stack and layout
 
-React 18 + TypeScript + Vite, wrapped in Tauri 2 (`src-tauri/`, a minimal Rust shell with no custom commands). `src-tauri/Info.plist` carries `NSMicrophoneUsageDescription`, and `entitlements.plist` grants audio input. Without these, macOS denies the microphone. The PRD's future backend (PostgreSQL, task queue, model gateway) does not exist yet.
+React 18 + TypeScript + Vite, wrapped in Tauri 2 (`src-tauri/`, a minimal Rust shell whose only custom commands are the speech ones). `src-tauri/Info.plist` carries `NSMicrophoneUsageDescription`, and `entitlements.plist` grants audio input. Without these, macOS denies the microphone. The PRD's future backend (PostgreSQL, task queue, model gateway) does not exist yet.
 
 Code map (`src/`):
 - `exam-core/session.ts`: a pure state machine. Each transition takes `(session, now)` and returns `{session, events}`. `ExamPlayer.tsx` serialises transitions through a queue and persists events and the session *before* updating the UI.
@@ -66,9 +73,17 @@ Code map (`src/`):
   - `fluency.ts` combines acoustic pauses with ASR word timing (speech rate; "stretched" words, because SpeechAnalyzer folds silence into the previous word). The recognizer drops fillers and repetitions, so those can't be detected.
   - WFD keeps exact spelling but accepts UK/US variants. A wrong word form is reported as `word_substitution`, not misspelling. Surplus words beyond the reference length each cancel one correct word after a 1-word tolerance (anti-padding).
   - Content weight: `CONTENT_WEIGHT` = RA 0.55 / RS 0.75. Every threshold is internal and uncalibrated (PRD §9).
-- `learner/model.ts`, `review/items.ts`, `sprint/engine.ts`: the skill states, mistake lifecycle and planner. All are pure and unit-tested.
+- `evidence/policy.ts`: the single Evidence Policy. It turns outcomes into per-metric `SkillEvidence`, with separate eligibility for diagnosis, baseline and retest, plus reason codes (SEEN_ITEM, ASSISTED, AUDIO_INVALID, INTERRUPTED, DEBUG…). Exposure (first-seen) comes from the `exposures` store, which is first-write-wins.
+- `learner/model.ts`, `review/items.ts`, `sprint/engine.ts`: the skill states (computed from SkillEvidence), the mistake lifecycle, and the planner. Reviews are projected from retest facts: only targeted, unseen and family-distinct retests count. All three are pure and unit-tested.
+- `sprint/assessment.ts`: AssessmentPlan (frozen baseline refs) and SprintOutcome (median and threshold protocol, revisioned and recomputed after re-scoring). The RS protocol numbers live in `config/trial.ts` as trial parameters, not facts.
+- `learning/`: the Lesson Runtime (`lesson.ts`: resumable runs, idempotent step submits, deterministic branch rules), the fixed RS chunking course (`rsCourse.ts`), the step evaluator, and the Study Kit generator. Lesson performance is training evidence only.
+- `coach/tools.ts`: Coach tool executor. It needs a grant and scope, refuses during a strict exam, and the model can't call apply tools. Receipts are idempotent. A card shows "已保存" only once a receipt exists.
+- `app/study.ts`: wires these together: propose, confirm or discard RS sprint candidates (hash, expiry and stale-base checks); the kit; lessons; and the plan baseline and retest papers (`startPlanTest`).
 - `audio/`: recorder (MediaRecorder with silence auto-stop), TTS with a watchdog so a missing `onend` never hangs an exam, and ASR.
-- `storage/db.ts`: IndexedDB. Outcomes use `add`, so they are append-only. Events are keyed by `event_id`, which dedupes them.
+- `storage/db.ts`: IndexedDB v2. Outcomes use `add`, so they are append-only. Events are keyed by `event_id`, which dedupes them.
+  - `commitTransition` writes the session snapshot, events, exposures and recording binding in one transaction.
+  - That transaction checks the session revision and the per-window lease. A second window becomes read-only; a crashed window's lease lapses after `LEASE_MS`, and then the reloaded window takes over and runs `resume`.
+  - Command receipts make confirmations replay-safe.
 - `app/`: services tying the modules together (scoring a finished session, updating reviews, completing Sprint tasks) and the React store with simple route state.
 - `ui/`: pages plus `exam/ExamPlayer.tsx`.
 

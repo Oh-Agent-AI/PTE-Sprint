@@ -1,7 +1,7 @@
 {
   "name": "pte-sprint",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -22,7 +22,9 @@
     "web:build": "tsc -b && vite build",
     "web:preview": "vite preview --open",
     "e2e:web": "npm run web:build && node scripts/e2e-web.mjs",
-    "accept": "node scripts/accept.mjs"
+    "accept": "node scripts/accept.mjs",
+    "content:check": "vite-node scripts/content-check.ts --",
+    "ci": "npm run typecheck && npm test && npm run content:check && npm run build && node scripts/e2e.mjs && node scripts/e2e-web.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
