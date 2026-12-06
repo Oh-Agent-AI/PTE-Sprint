@@ -1,0 +1,21 @@
+# deps / build output
+node_modules
+dist
+src-tauri/target
+src-tauri/gen
+*.tsbuildinfo
+
+# local / OS
+.DS_Store
+.env
+.env.*
+*.log
+.vscode/*
+!.vscode/extensions.json
+.idea
+.claude/settings.local.json
+
+# exports & benchmark artefacts (contain learner recordings or generated audio)
+pte-sprint-export-*.json
+*.wav
+*.aiff

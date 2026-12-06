@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>PTE Sprint records your answers to speaking questions so you can replay and review them. Recordings stay on this Mac.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>PTE Sprint transcribes your spoken answers on this Mac to check which words you said. Audio is not sent to any server.</string>
+</dict>
+</plist>
